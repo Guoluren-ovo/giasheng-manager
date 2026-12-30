@@ -1,0 +1,11 @@
+# 伽声管家 依赖（用户 Python 3.10.9 已安装）
+flask>=3.0
+mutagen>=1.47
+pillow>=10
+imageio-ffmpeg>=0.5
+psutil>=5.9
+comtypes>=1.4
+pycaw>=20240210
+hidapi>=0.14
+pytest>=8
+musicdl==2.14.2

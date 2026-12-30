@@ -1,0 +1,21 @@
+# 运行数据与用户资料（不入库）
+data/
+backups/
+downloads/
+musicdl_outputs/
+runtime/
+*.log
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 打包产物
+dist/
+*.zip
