@@ -45,7 +45,8 @@ BASELINE_COUNT = _f_audio_count()
 
 def test_scan_real_drive():
     data = library.scan(force=True)
-    assert data["count"] == BASELINE_COUNT == 48, f"扫描条数 {data['count']}"
+    # 注意：不再硬编码 48（用户可能继续往耳机里传新歌），改为与运行期 F: 实际音频数基线一致
+    assert data["count"] == BASELINE_COUNT >= 48, f"扫描条数 {data['count']} 基线 {BASELINE_COUNT}"
     assert data["drive"] == "F:"
     assert data["summary"] == {"ok": len([i for i in data["items"] if i["compat"]["level"] == "ok"]),
                                "warn": len([i for i in data["items"] if i["compat"]["level"] == "warn"]),

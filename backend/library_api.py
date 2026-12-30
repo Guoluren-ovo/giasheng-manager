@@ -12,7 +12,7 @@ from datetime import datetime
 from flask import Blueprint, request, send_file, jsonify
 
 import config
-from backend import library, transcode
+from backend import library, library_delete as ld, transcode
 
 bp = Blueprint("library", __name__)
 
@@ -115,6 +115,18 @@ def api_library_item():
         return _ok(item, "标注已更新")
     except Exception as e:
         return _fail(f"更新标注失败: {repr(e)}")
+
+
+@bp.route("/api/library/delete", methods=["POST"])
+def api_library_delete():
+    try:
+        body = request.get_json(force=True, silent=True) or {}
+        result = ld.delete_tracks(body.get("names"))
+        return _ok(result, f"已删除 {result['deleted_count']} 首")
+    except ld.DeleteError as exc:
+        return _fail(exc.message, exc.code)
+    except Exception as e:
+        return _fail(f"删除失败: {repr(e)}", 500)
 
 
 # ---------------------------------------------------------------------------

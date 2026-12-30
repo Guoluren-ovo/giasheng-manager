@@ -15,6 +15,7 @@
 退出码：FAIL>0 → 1；全部通过 → 0。
 """
 import argparse
+import json
 import os
 import sys
 import time
@@ -37,7 +38,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = os.path.join(ROOT, "docs", "screenshots")
 os.makedirs(SHOTS, exist_ok=True)
 
-# 浏览器 SEVERE 日志中允许忽略的已知噪音（favicon 404 等）；被忽略项会在输出中列明
+# 浏览器 SEVERE 日志中允许忽略的已知噪音（仅 favicon 404）；被忽略项会在输出中列明
 IGNORE_PATTERNS = [
     "favicon.ico",
     "favicon",
@@ -82,6 +83,292 @@ def wait_present(driver, css, timeout=10):
 
 def panel_id(mtab):
     return f"#music-panel-{mtab}"
+
+
+# --------------------------------------------------------------------------
+# v2 增量（§10–§13）：下载位置（本机 / 耳机 U 盘）
+# --------------------------------------------------------------------------
+def fetch_settings(base_url):
+    """返回 (settings_dict|None, status_code|str)。"""
+    try:
+        r = requests.get(base_url + "/api/music/settings", timeout=8, verify=False)
+        if r.status_code == 200:
+            return (r.json().get("data") or {}), r.status_code
+        return None, r.status_code
+    except Exception as exc:
+        return None, f"ERR {type(exc).__name__}: {exc}"
+
+
+def _seg_state(driver, el_id):
+    els_ = driver.find_elements(By.CSS_SELECTOR, f"#{el_id}")
+    if not els_:
+        return None
+    el = els_[0]
+    cls = el.get_attribute("class") or ""
+    return {
+        "active": "active" in cls,
+        "aria_checked": el.get_attribute("aria-checked"),
+        "title": el.get_attribute("title") or "",
+    }
+
+
+def _current_dl_title(driver):
+    rows = driver.find_elements(By.CSS_SELECTOR, "#music-results .music-track")
+    if not rows:
+        return None
+    btn = rows[0].find_elements(By.CSS_SELECTOR, ".mt-download")
+    return btn[0].get_attribute("title") if btn else None
+
+
+def _ensure_results(driver, keyword):
+    """确保搜索结果行存在；返回可见行列表。"""
+    sb = els(driver, '[data-mtab="search"]')
+    if sb:
+        sb[0].click()
+        time.sleep(0.4)
+    rows = [r for r in els(driver, "#music-results .music-track") if r.is_displayed()]
+    if rows:
+        return rows
+    inp = els(driver, "#music-search-input")
+    btn = els(driver, "#music-search-btn")
+    if inp and btn:
+        inp[0].clear()
+        inp[0].send_keys(keyword)
+        btn[0].click()
+        try:
+            wait_present(driver, "#music-results .music-track", timeout=45)
+            return [r for r in els(driver, "#music-results .music-track") if r.is_displayed()]
+        except TimeoutException:
+            return []
+    return []
+
+
+# 伪 fetch：拦截 /api/music/download（精确匹配）与本机轮询占位，其余 URL 透传原 fetch。
+# 仅记录调用 URL/body，不触达真实入队、不写 F:。
+FAKE_FETCH_JS = """
+window.__dlCalls = [];
+window.__origFetch = window.fetch;
+function __bodyString(b) { return (typeof b === 'string') ? b : String(b || ''); }
+window.fetch = function (input, init) {
+  var url = typeof input === 'string' ? input : (input && input.url) || '';
+  var bodyStr = __bodyString(init && init.body);
+  window.__dlCalls.push({ url: url, body: bodyStr });
+  if (url === '/api/music/download') {
+    var parsed = null;
+    try { parsed = JSON.parse(bodyStr); } catch (e) {}
+    var payload;
+    if (parsed && parsed.target === 'earphone') {
+      payload = { ok: true, data: {
+        mode: 'earphone', jobs: [], queued: 0,
+        rejected: [{ name: 'x', reason: '未检测到耳机' }],
+        error: '未检测到伽声耳机，请先到「设备连接」页扫描设备'
+      } };
+    } else {
+      payload = { ok: true, data: { download_id: 'stub-local', mode: 'local', status: 'done' } };
+    }
+    return Promise.resolve(new Response(JSON.stringify(payload),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  }
+  if (url.indexOf('/api/music/download/') === 0) {
+    return Promise.resolve(new Response(JSON.stringify(
+      { ok: true, data: { status: 'error', message: 'stub' } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  }
+  return window.__origFetch.apply(this, arguments);
+};
+"""
+
+RESTORE_FETCH_JS = "window.fetch = window.__origFetch;"
+
+
+def run_v2_hint_flow(driver, keyword):
+    """耳机模式未连接引导条：伪 fetch 拦截后点首行下载，断言引导条/请求参数/无本机轮询。"""
+    ear = els(driver, "#music-dl-target-earphone")
+    if not ear:
+        skip("v2: 未连接引导条", "earphone 控件缺失")
+        return
+    ear[0].click()
+    time.sleep(1.0)
+
+    rows = _ensure_results(driver, keyword)
+    if not rows:
+        skip("v2: 未连接引导条", "搜索无结果，无法点击下载")
+        loc = els(driver, "#music-dl-target-local")
+        if loc:
+            loc[0].click()
+        return
+
+    driver.execute_script(FAKE_FETCH_JS)
+
+    dl_btn = rows[0].find_elements(By.CSS_SELECTOR, ".mt-download")
+    check(bool(dl_btn), "v2: 引导条场景首行存在 .mt-download")
+    if not dl_btn:
+        driver.execute_script(RESTORE_FETCH_JS)
+        loc = els(driver, "#music-dl-target-local")
+        if loc:
+            loc[0].click()
+        return
+    dl_btn[0].click()
+
+    # 引导条出现
+    hint = els(driver, "#music-dl-hint")
+    try:
+        wait_present(driver, "#music-dl-hint", timeout=5)
+        hint = els(driver, "#music-dl-hint")
+        check(bool(hint), "v2: 未连接时出现 #music-dl-hint 引导条")
+        hint_txt = hint[0].text.strip() if hint else ""
+        check("未检测到耳机 U 盘" in hint_txt,
+              "v2: 引导条文案含「未检测到耳机 U 盘」", hint_txt[:40])
+        check(len(els(driver, "#music-dl-hint-retry")) == 1,
+              "v2: 引导条含 #music-dl-hint-retry")
+        check(len(els(driver, "#music-dl-hint-local")) == 1,
+              "v2: 引导条含 #music-dl-hint-local")
+        shot(driver, "music_07_dl_hint.png")
+    except TimeoutException:
+        check(False, "v2: 未连接时出现 #music-dl-hint 引导条", "超时")
+
+    # 调用记录断言
+    calls = driver.execute_script("return window.__dlCalls || []")
+    post_calls = [c for c in calls if c.get("url") == "/api/music/download"]
+    poll_calls = [c for c in calls if (c.get("url") or "").startswith("/api/music/download/")]
+    check(len(post_calls) >= 1, "v2: 拦截到 POST /api/music/download",
+          f"次数={len(post_calls)}")
+    target_ok = options_ok = False
+    body = None
+    if post_calls:
+        try:
+            body = json.loads(post_calls[0].get("body") or "null")
+            target_ok = body.get("target") == "earphone"
+            options_ok = isinstance(body.get("options"), dict)
+        except Exception:
+            body = None
+        check(target_ok, "v2: POST download body target==='earphone'", str(body)[:120])
+        check(options_ok, "v2: POST download body 携带 options", str(body)[:120])
+    check(len(poll_calls) == 0, "v2: 未发起 /api/music/download/<id> 本机轮询",
+          f"poll={[c['url'] for c in poll_calls]}")
+
+    # 可选：点「改存本机」→ 应 POST /api/music/settings 切 local（伪 fetch 下 download 走 stub）
+    local_btn = els(driver, "#music-dl-hint-local")
+    if local_btn:
+        local_btn[0].click()
+        time.sleep(1.0)
+        calls2 = driver.execute_script("return window.__dlCalls || []")
+        settings_calls = [c for c in calls2 if c.get("url") == "/api/music/settings"]
+        check(len(settings_calls) >= 1,
+              "v2(可选): 改存本机触发 POST /api/music/settings",
+              f"次数={len(settings_calls)}")
+        loc_mode = None
+        if settings_calls:
+            try:
+                b = json.loads(settings_calls[-1].get("body") or "null")
+                loc_mode = b.get("download_mode")
+            except Exception:
+                pass
+        check(loc_mode == "local", "v2(可选): 改存本机 settings download_mode=local",
+              str(loc_mode))
+
+    # 恢复 fetch 与 local 模式（本次拦截不产生真实请求，不污染 settings）
+    driver.execute_script(RESTORE_FETCH_JS)
+    loc = els(driver, "#music-dl-target-local")
+    if loc:
+        loc[0].click()
+        time.sleep(0.8)
+
+
+def run_v2_dl_target_flow(driver, base_url, keyword):
+    """v2 下载位置控件：默认态、持久化、title、未连接引导条。"""
+    settings, status = fetch_settings(base_url)
+    if settings is None:
+        print(f"\n[提示] GET /api/music/settings 状态={status}，v2 下载位置功能尚未加载。")
+        check(False, "v2: GET /api/music/settings 已就绪", f"status={status}")
+        check(False, "v2: #music-download-target 控件存在", "settings 未就绪时无法进入交互")
+        return
+
+    nav = els(driver, '.nav-item[data-page="music"]')
+    if nav:
+        nav[0].click()
+        time.sleep(1.5)
+
+    target_el = els(driver, "#music-download-target")
+    local_el = els(driver, "#music-dl-target-local")
+    ear_el = els(driver, "#music-dl-target-earphone")
+    note_el = els(driver, "#music-dl-target-note")
+
+    check(len(target_el) == 1, "v2: 存在 #music-download-target")
+    check(len(local_el) == 1, "v2: 存在 #music-dl-target-local")
+    check(len(ear_el) == 1, "v2: 存在 #music-dl-target-earphone")
+    check(bool(note_el) and bool(note_el[0].text.strip()),
+          "v2: #music-dl-target-note 有文案",
+          note_el[0].text.strip()[:30] if note_el else "")
+
+    if not (local_el and ear_el):
+        return
+
+    lstate = _seg_state(driver, "music-dl-target-local")
+    check(lstate and lstate["active"] and lstate["aria_checked"] == "true",
+          "v2: 默认 local 选中(active + aria-checked=true)", str(lstate))
+
+    # 截图：下载位置切换控件
+    shot(driver, "music_06_dl_target.png")
+
+    _ensure_results(driver, keyword)
+
+    # ---- 切到 earphone ----
+    ear_el[0].click()
+    time.sleep(1.0)
+    try:
+        WebDriverWait(driver, 5).until(
+            lambda d: bool(els(d, "#music-dl-target-earphone")) and
+            "active" in (els(d, "#music-dl-target-earphone")[0].get_attribute("class") or ""))
+    except TimeoutException:
+        pass
+    estate = _seg_state(driver, "music-dl-target-earphone")
+    check(estate and estate["active"] and estate["aria_checked"] == "true",
+          "v2: 切到 earphone 后选中态生效", str(estate))
+
+    settings2, _ = fetch_settings(base_url)
+    check(bool(settings2) and settings2.get("download_mode") == "earphone",
+          "v2: GET settings 持久化为 earphone", str(settings2))
+
+    t_ear = _current_dl_title(driver)
+    check(t_ear == "下载到耳机 U 盘",
+          "v2: earphone 下 .mt-download title=下载到耳机 U 盘", t_ear or "无结果行")
+
+    # ---- 刷新后持久化 ----
+    driver.refresh()
+    time.sleep(2.0)
+    nav = els(driver, '.nav-item[data-page="music"]')
+    if nav:
+        nav[0].click()
+        time.sleep(1.8)
+    try:
+        wait_present(driver, "#music-download-target", timeout=8)
+    except TimeoutException:
+        pass
+    estate2 = _seg_state(driver, "music-dl-target-earphone")
+    check(estate2 and estate2["active"] and estate2["aria_checked"] == "true",
+          "v2: 刷新后 earphone 仍 active（持久化生效）", str(estate2))
+    lstate2 = _seg_state(driver, "music-dl-target-local")
+    check(lstate2 and not lstate2["active"], "v2: 刷新后 local 未选中")
+
+    # ---- 切回 local ----
+    local_el2 = els(driver, "#music-dl-target-local")
+    if local_el2:
+        local_el2[0].click()
+        time.sleep(1.0)
+    settings3, _ = fetch_settings(base_url)
+    check(bool(settings3) and settings3.get("download_mode") == "local",
+          "v2: 切回 local 后 GET settings=local", str(settings3))
+    lstate3 = _seg_state(driver, "music-dl-target-local")
+    check(lstate3 and lstate3["active"], "v2: 切回 local 后选中态生效", str(lstate3))
+
+    _ensure_results(driver, keyword)
+    t_local = _current_dl_title(driver)
+    check(t_local == "下载到本机",
+          "v2: local 下 .mt-download title=下载到本机", t_local or "无结果行")
+
+    # ---- 未连接引导条（伪 fetch 拦截，不触达真实入队）----
+    run_v2_hint_flow(driver, keyword)
 
 
 # --------------------------------------------------------------------------
@@ -502,6 +789,9 @@ def run_interactive_flow(driver, base_url, keyword):
         check(dims["sw"] <= dims["iw"] + 2, "队列页无横向溢出",
               f"scrollWidth={dims['sw']} innerWidth={dims['iw']}")
 
+    # 8) v2 增量：下载位置（本机 / 耳机 U 盘）
+    run_v2_dl_target_flow(driver, base_url, keyword)
+
 
 # --------------------------------------------------------------------------
 # 入口
@@ -524,6 +814,16 @@ def main():
     print(f"[探测] /api/music/sources 状态: {info['sources_status']}")
     if info["note"]:
         print(f"[探测] {info['note']}")
+
+    # v2 增量探测：/api/music/settings 是否就绪（404 表示 v2 尚未随 5002 加载）
+    v2_not_ready = False
+    try:
+        sr = requests.get(base_url + "/api/music/settings", timeout=8, verify=False)
+        v2_not_ready = sr.status_code != 200
+        print(f"[探测] /api/music/settings 状态: {sr.status_code}")
+    except Exception as exc:
+        v2_not_ready = True
+        print(f"[探测] /api/music/settings 请求失败: {type(exc).__name__}: {exc}")
 
     opts = webdriver.ChromeOptions()
     opts.add_argument("--headless=new")
@@ -559,6 +859,19 @@ def main():
         else:
             run_interactive_flow(driver, base_url, keyword)
 
+        # 收尾：防御性还原 download_mode=local（若 v2 已就绪），避免污染用户设置
+        try:
+            r = requests.get(base_url + "/api/music/settings", timeout=8, verify=False)
+            if r.ok:
+                data = r.json().get("data") or {}
+                if data.get("download_mode") != "local":
+                    requests.post(base_url + "/api/music/settings",
+                                  json={"download_mode": "local"},
+                                  timeout=8, verify=False)
+                    print("[收尾] 已将 download_mode 还原为 local")
+        except Exception as exc:
+            print(f"[收尾] 还原 settings 失败（不阻断）: {exc}")
+
         # 控制台错误（未就绪 / 交互场景均统计一次）
         real, ignored = collect_console_errors(driver)
         print("\n--- 控制台噪音（已忽略） ---")
@@ -580,6 +893,9 @@ def main():
             print("  - " + f)
     if service_not_ready:
         print("\n[结论] 5002 尚未重启加载在线音乐模块；请由 Organizer 重启 5002 后重跑本脚本。")
+    elif v2_not_ready:
+        print("\n[结论] /api/music/settings 404 或前端 v2 控件缺失：5002 尚未加载 v2 下载位置增量；")
+        print("       请由 Organizer 重启 5002 后重跑本脚本（脚本未自行重启/杀进程）。")
     sys.exit(1 if failed else 0)
 
 

@@ -31,6 +31,12 @@ const state = {
   bitrate: 192,
   results: null,
   backups: null,
+  // v3 曲库删除：选中集合 / 传输忙状态 / 删除进行中
+  libSel: new Set(),
+  libBusy: false,
+  libBusyTitle: '正在传输歌曲，请稍后再删',
+  libDeleting: false,
+  libBusyTimer: null,
 };
 
 /* ------------------------------------------------------------
@@ -166,9 +172,10 @@ function confirmModal(options) {
   return new Promise(function (resolve) {
     const root = $('#modal-root');
     const danger = !!options.danger;
+    const modalIdAttr = options.modalId ? ' id="' + escapeHtml(options.modalId) + '"' : '';
     root.innerHTML =
       '<div class="modal-overlay">' +
-        '<div class="modal" role="dialog">' +
+        '<div class="modal" role="dialog"' + modalIdAttr + '>' +
           '<div class="modal-title">' + escapeHtml(options.title) + '</div>' +
           '<div class="modal-body">' + options.body + '</div>' +
           '<div class="modal-actions">' +
@@ -594,6 +601,13 @@ function renderLibrary() {
         '<option value="compat"' + (state.filters.sort === 'compat' ? ' selected' : '') + '>按兼容性</option>' +
       '</select>' +
     '</div>' +
+    '<div class="lib-delete-bar" id="lib-delete-bar">' +
+      '<label class="lib-select-all-wrap"><input type="checkbox" class="lib-check" id="lib-select-all" aria-label="全选">全选</label>' +
+      '<span class="lib-selected-count" id="lib-selected-count">已选 0 首</span>' +
+      '<button class="btn sm danger" id="lib-batch-delete" type="button" disabled>删除所选（0）</button>' +
+      '<span class="lib-busy-note" id="lib-busy-note" hidden>正在传输歌曲，暂时不能删除</span>' +
+      '<span class="lib-delete-tip">从耳机 U 盘 F: 永久删除，不进回收站</span>' +
+    '</div>' +
     '<div id="lib-list"></div>' +
     '<div class="song-foot" id="lib-foot"></div>';
 
@@ -610,7 +624,22 @@ function renderLibrary() {
   });
   $('#lib-sort').onchange = function (e) { state.filters.sort = e.target.value; renderLibrary(); };
 
+  const allSel = $('#lib-select-all');
+  if (allSel) allSel.onchange = function () {
+    const names = filteredLibrary().map(function (it) { return it.name; });
+    if (allSel.checked) names.forEach(function (n) { state.libSel.add(n); });
+    else state.libSel.clear();
+    libUpdateSelectionUI();
+  };
+  const batchDel = $('#lib-batch-delete');
+  if (batchDel) batchDel.onclick = function () {
+    const names = Array.from(state.libSel);
+    if (!names.length) return;
+    libAskDelete(names, batchDel);
+  };
+
   renderLibraryList(list);
+  libRefreshBusy();
 }
 
 function renderLibraryList(list) {
@@ -627,6 +656,7 @@ function renderLibraryList(list) {
       '<div class="empty-title">' + (state.library.items.length ? '没有符合条件的曲目' : '曲库为空') + '</div>' +
       '<div class="text-2 small">' + (state.library.items.length ? '尝试调整搜索或筛选条件。' : '可在「导入与转码」页把电脑音频导入耳机。') + '</div></div>';
     $('#lib-foot').textContent = '共 0 首';
+    libUpdateSelectionUI();
     return;
   }
 
@@ -641,6 +671,7 @@ function renderLibraryList(list) {
     ].filter(Boolean).join(' · ');
 
     return '<div class="song-row" data-name="' + escapeHtml(it.name) + '">' +
+      '<input type="checkbox" class="lib-check lib-row-check" data-name="' + escapeHtml(it.name) + '" aria-label="选择 ' + escapeHtml(it.name) + '">' +
       '<span class="song-idx">' + (i + 1) + '</span>' +
       '<span class="badge ext ext-badge">' + escapeHtml((it.ext || it.format || '').toUpperCase()) + '</span>' +
       '<span class="song-name" title="' + escapeHtml(it.name) + '">' + escapeHtml(it.name) + '</span>' +
@@ -650,6 +681,7 @@ function renderLibraryList(list) {
       '<span class="song-compat"><span class="badge ' + lv + '" title="' + issues + '">' + COMPAT_LABEL[lv] + '</span></span>' +
       '<button class="star-btn' + (it.favorite ? ' on' : '') + '" data-act="fav" type="button" title="收藏">' + STAR_SVG + '</button>' +
       '<button class="btn sm ghost" data-act="preview" type="button">试听</button>' +
+      '<button class="btn sm danger-ghost lib-del-btn" data-act="delete" type="button" title="从耳机 U 盘永久删除">删除</button>' +
     '</div>';
   }).join('') + '</div>';
 
@@ -660,12 +692,194 @@ function renderLibraryList(list) {
     const name = row.dataset.name;
     const favBtn = row.querySelector('[data-act="fav"]');
     const prevBtn = row.querySelector('[data-act="preview"]');
+    const checkBox = row.querySelector('.lib-row-check');
+    const delBtn = row.querySelector('.lib-del-btn');
 
     favBtn.onclick = function (e) { e.stopPropagation(); toggleFavorite(name, favBtn); };
     prevBtn.onclick = function (e) { e.stopPropagation(); playByName(name); };
-    row.onclick = function () { openDetail(name); };
-    row.ondblclick = function () { playByName(name); };
+    if (checkBox) checkBox.onchange = function () {
+      if (checkBox.checked) state.libSel.add(name); else state.libSel.delete(name);
+      libUpdateSelectionUI();
+    };
+    if (delBtn) delBtn.onclick = function (e) { e.stopPropagation(); libAskDelete([name], delBtn); };
+    row.onclick = function (e) {
+      if (e.target.closest('input,button')) return;
+      openDetail(name);
+    };
+    row.ondblclick = function (e) {
+      if (e.target.closest('input,button')) return;
+      playByName(name);
+    };
   });
+
+  // 选中集合仅保留当前曲库中仍存在的条目
+  const alive = new Set(state.library.items.map(function (it) { return it.name; }));
+  Array.from(state.libSel).forEach(function (n) { if (!alive.has(n)) state.libSel.delete(n); });
+  libUpdateSelectionUI();
+}
+
+/* ---------- v3 曲库删除：忙状态 / 选中 / 确认 / 执行 ---------- */
+
+async function libRefreshBusy() {
+  try {
+    const st = await api('/api/music/earphone/status', { silent: true });
+    state.libBusy = !!(st && st.busy);
+  } catch (e) { state.libBusy = false; }
+  libApplyBusyUI();
+}
+
+function libApplyBusyUI() {
+  const busy = state.libBusy;
+  const note = $('#lib-busy-note');
+  if (note) note.hidden = !busy;
+  document.querySelectorAll('.lib-del-btn').forEach(function (b) {
+    b.disabled = busy || state.libDeleting;
+    b.title = busy ? state.libBusyTitle : '从耳机 U 盘永久删除';
+  });
+  const batch = $('#lib-batch-delete');
+  if (batch) batch.title = busy ? state.libBusyTitle : '';
+  libUpdateSelectionUI();
+}
+
+function libUpdateSelectionUI() {
+  const count = state.libSel.size;
+  const countEl = $('#lib-selected-count');
+  if (countEl) countEl.textContent = '已选 ' + count + ' 首';
+  const batch = $('#lib-batch-delete');
+  if (batch) {
+    batch.textContent = '删除所选（' + count + '）';
+    batch.disabled = state.libBusy || state.libDeleting || count === 0;
+  }
+  const all = $('#lib-select-all');
+  if (all) {
+    const names = filteredLibrary().map(function (it) { return it.name; });
+    const visible = names.filter(function (n) { return state.libSel.has(n); });
+    all.checked = names.length > 0 && visible.length === names.length;
+    all.indeterminate = visible.length > 0 && visible.length < names.length;
+    all.disabled = names.length === 0;
+  }
+  document.querySelectorAll('.lib-row-check').forEach(function (cb) {
+    cb.checked = state.libSel.has(cb.dataset.name);
+  });
+}
+
+async function libAskDelete(names, triggerBtn) {
+  if (state.libDeleting) return;
+  await libRefreshBusy();
+  if (state.libBusy) { toast('正在传输歌曲，请稍后再删', 'error'); return; }
+  const alive = state.library.items.map(function (it) { return it.name; });
+  const list = (names || []).filter(function (n) { return alive.indexOf(n) >= 0; });
+  if (!list.length) return;
+  const ok = await confirmModal({
+    modalId: 'lib-delete-confirm',
+    title: '确认删除耳机歌曲',
+    danger: true,
+    confirmText: '永久删除',
+    cancelText: '取消',
+    body: libBuildDeleteModalBody(list),
+  });
+  if (!ok) return;
+  libDelete(list, triggerBtn);
+}
+
+function libBuildDeleteModalBody(names) {
+  const byName = {};
+  state.library.items.forEach(function (it) { byName[it.name] = it; });
+  const items = names.map(function (n) {
+    const it = byName[n] || {};
+    return { name: n, size: it.size || 0, sizeText: formatBytes(it.size || 0) };
+  });
+  const shown = items.slice(0, 8);
+  const li = shown.map(function (it) {
+    return '<li class="lib-del-item"><span class="lib-del-name">' + escapeHtml(it.name) +
+      '</span><span class="lib-del-size">' + escapeHtml(it.sizeText) + '</span></li>';
+  }).join('');
+  const extra = items.length > 8 ? '<li class="lib-del-item">… 等共 ' + items.length + ' 首</li>' : '';
+  const totalBytes = items.reduce(function (a, it) { return a + it.size; }, 0);
+  return '<div class="lib-del-warn">以下歌曲将从耳机 U 盘 F: <b>永久删除</b>，不进回收站，也不会自动备份。</div>' +
+    '<ul class="lib-del-list">' + li + extra + '</ul>' +
+    '<div class="lib-del-total">共 ' + items.length + ' 首 · 合计 ' + escapeHtml(formatBytes(totalBytes)) + '</div>';
+}
+
+async function libDelete(names, triggerBtn) {
+  if (state.libDeleting) return;
+  state.libDeleting = true;
+  const prevText = triggerBtn ? triggerBtn.textContent : '';
+  const batch = $('#lib-batch-delete');
+  const batchPrev = batch ? batch.textContent : '';
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.classList.add('loading');
+  }
+  if (batch && batch !== triggerBtn) {
+    batch.disabled = true;
+    batch.textContent = '删除中…';
+  }
+  try {
+    libStopIfPlaying(names);
+    const data = await api('/api/library/delete', { method: 'POST', body: { names: names.slice() } });
+    const dc = data.deleted_count || 0, fc = data.failed_count || 0;
+    const rem = data.remaining;
+    toast('已删除 ' + dc + ' 首，剩余 ' + rem + ' 首', dc ? 'success' : 'info');
+    if (fc > 0 && data.failed && data.failed.length) {
+      const f0 = data.failed[0];
+      toast('有 ' + fc + ' 首未删除：' + (f0.name || '') + ' — ' + (f0.error || ''), 'error', 5000);
+    }
+    // 本地即时移除（大小写不敏感）
+    const lower = function (s) { return String(s || '').toLowerCase(); };
+    const delNames = (data.deleted || []).map(function (d) { return d.name; });
+    state.library.items = state.library.items.filter(function (it) {
+      return !delNames.some(function (n) { return lower(n) === lower(it.name); });
+    });
+    Array.from(state.libSel).forEach(function (n) {
+      if (!state.library.items.some(function (it) { return lower(it.name) === lower(n); })) state.libSel.delete(n);
+    });
+    state.library.count = state.library.items.length;
+    state.library.total_bytes = state.library.items.reduce(function (a, it) { return a + (it.size || 0); }, 0);
+    if (state.detailName && delNames.some(function (n) { return lower(n) === lower(state.detailName); })) closeDrawer();
+
+    await refreshLibrary(); // GET /api/library，不带 refresh=1，不调用 scan
+    if (state.page === 'library') renderLibrary();
+    await refreshStatus();
+    if (state.page === 'order') { await loadOrder(); renderOrder(); }
+    if (typeof musicState !== 'undefined' && musicState.initialized && typeof musicRefreshInEar === 'function') {
+      await musicRefreshInEar();
+    }
+  } catch (e) {
+    /* api() 已 toast 中文 error；按钮状态在 finally 恢复 */
+  } finally {
+    state.libDeleting = false;
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.classList.remove('loading');
+      triggerBtn.textContent = prevText;
+    }
+    if (batch && batch !== triggerBtn) {
+      batch.classList.remove('loading');
+      batch.textContent = batchPrev;
+    }
+    libRefreshBusy();
+    libUpdateSelectionUI();
+  }
+}
+
+function libStopIfPlaying(names) {
+  if (player.idx < 0 || !player.queue.length) return;
+  const cur = player.queue[player.idx];
+  if (!cur) return;
+  const lower = function (s) { return String(s || '').toLowerCase(); };
+  const hit = (names || []).some(function (n) { return lower(n) === lower(cur.name); });
+  if (!hit) return;
+  audioEl.pause();
+  audioEl.removeAttribute('src');
+  audioEl.load();
+  player.queue = player.queue.filter(function (_, i) { return i !== player.idx; });
+  player.idx = -1;
+  const bar = $('#player-bar');
+  if (bar) bar.classList.add('hidden');
+  const pn = $('#pb-name'); if (pn) pn.textContent = '';
+  const pt = $('#pb-time'); if (pt) pt.textContent = '0:00 / 0:00';
+  const pp = $('#pb-progress'); if (pp) pp.value = 0;
 }
 
 function findItem(name) {
@@ -1751,6 +1965,12 @@ setInterval(async function () {
   }
 }, 5000);
 
+// 曲库页：每 2 秒刷新传输忙状态（非曲库页跳过）
+setInterval(async function () {
+  if (state.page !== 'library') return;
+  await libRefreshBusy();
+}, 2000);
+
 // 按键事件每 500ms 轮询
 setInterval(async function () {
   try {
@@ -1789,11 +2009,15 @@ const musicState = {
   totalSources: 0,
   pendingResults: [],
   renderTimer: null,
-  downloads: {},            // download_id -> {btn, timer, track}
+  downloads: {},            // download_id -> {mode, btn, timer, track, jobId}
   queueStatus: null,
   pollTimer: null,
   lastFinishedKeys: null,    // Set of finished_at
   inEarTimer: null,
+  settings: { download_mode: 'local', force: 'auto', overwrite: false }, // v2 下载位置/格式/覆盖设置
+  earStatus: null,          // /api/music/earphone/options 返回的连接状态快照
+  dlHintTrack: null,        // 引导条上「改存本机」待回退的曲目
+  dlHintBtn: null,          // 引导条上「改存本机」待回退的按钮
 };
 
 const MUSIC_ICON_PLAY = '<svg viewBox="0 0 24 24" width="15" height="15"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>';
@@ -1809,6 +2033,8 @@ function loadMusicPage() {
     musicBindPage();
     musicState.initialized = true;
     musicLoadSources();
+    musicLoadSettings();   // 不阻塞页面：失败静默回落默认 local/auto/false
+    musicLoadEarStatus();  // 不阻塞页面：读取耳机连接状态快照
   }
   musicSwitchTab(musicState.tab);
 }
@@ -1821,6 +2047,14 @@ function musicPageSkeleton() {
       '<input class="music-input" id="music-search-input" type="search" placeholder="搜索歌曲 / 歌手 / 专辑" autocomplete="off">' +
       '<button class="music-btn primary" id="music-search-btn" type="button">搜索</button>' +
       '<button class="music-btn ghost" id="music-search-clear" type="button">清空</button>' +
+    '</div>' +
+    '<div class="music-dl-target" id="music-download-target" role="radiogroup" aria-label="下载位置">' +
+      '<span class="music-dl-target-label">下载位置</span>' +
+      '<div class="music-seg">' +
+        '<button class="music-seg-btn active" id="music-dl-target-local" type="button" role="radio" aria-checked="true" data-dl-target="local" title="「下载」按钮：保存到本机 downloads 目录">本机</button>' +
+        '<button class="music-seg-btn" id="music-dl-target-earphone" type="button" role="radio" aria-checked="false" data-dl-target="earphone" title="「下载」按钮：直接写入耳机 U 盘（走传输队列）">耳机 U 盘</button>' +
+      '</div>' +
+      '<span class="music-dl-target-note" id="music-dl-target-note"></span>' +
     '</div>' +
     '<div class="music-sources" id="music-sources"></div>' +
     '<div class="music-status-bar" id="music-search-status"></div>' +
@@ -1881,6 +2115,23 @@ function musicBindPage() {
   if (hc) hc.onclick = musicClearHistory;
   const cc = $('#music-queue-cancel');
   if (cc) cc.onclick = musicCancelQueue;
+
+  // v2 下载位置切换
+  document.querySelectorAll('#music-download-target .music-seg-btn').forEach(function (b) {
+    b.onclick = function () { musicSetDownloadMode(b.dataset.dlTarget); };
+  });
+
+  // 队列页格式 / 覆盖选项：更新内存设置并静默持久化
+  const forceSel = $('#music-force-select');
+  if (forceSel) forceSel.onchange = function () {
+    musicState.settings.force = forceSel.value || 'auto';
+    musicPersistSettings({ force: musicState.settings.force });
+  };
+  const overwriteChk = $('#music-overwrite-check');
+  if (overwriteChk) overwriteChk.onchange = function () {
+    musicState.settings.overwrite = !!overwriteChk.checked;
+    musicPersistSettings({ overwrite: musicState.settings.overwrite });
+  };
 }
 
 /* ---------- 音源 chips ---------- */
@@ -1922,6 +2173,125 @@ function musicRenderSourceChips() {
       }
     };
   });
+}
+
+/* ---------- v2 下载位置设置（本机 / 耳机 U 盘） ---------- */
+
+const MUSIC_FORCE_OPTIONS = ['auto', 'flac16', 'mp3_320'];
+
+async function musicLoadSettings() {
+  let data = null;
+  try {
+    data = await api('/api/music/settings', { silent: true });
+  } catch (e) { data = null; } // 接口未就绪：回落默认值，不打扰页面
+  if (data && typeof data === 'object') {
+    musicState.settings.download_mode = data.download_mode === 'earphone' ? 'earphone' : 'local';
+    musicState.settings.force = MUSIC_FORCE_OPTIONS.indexOf(data.force) >= 0 ? data.force : 'auto';
+    musicState.settings.overwrite = !!data.overwrite;
+  }
+  musicApplySettingsToUI();
+}
+
+async function musicLoadEarStatus() {
+  try {
+    musicState.earStatus = await api('/api/music/earphone/options', { silent: true });
+  } catch (e) { musicState.earStatus = null; }
+}
+
+async function musicPersistSettings(patch) {
+  try {
+    await api('/api/music/settings', { method: 'POST', body: patch, silent: true });
+  } catch (e) { /* 静默失败，不阻塞操作 */ }
+}
+
+function musicApplySettingsToUI() {
+  const mode = musicState.settings.download_mode === 'earphone' ? 'earphone' : 'local';
+  document.querySelectorAll('#music-download-target .music-seg-btn').forEach(function (b) {
+    const on = b.dataset.dlTarget === mode;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  const note = $('#music-dl-target-note');
+  if (note) {
+    note.textContent = mode === 'earphone'
+      ? '下载按钮直接写入耳机 U 盘（仍需连接耳机）'
+      : '下载按钮保存到本机';
+  }
+  const forceSel = $('#music-force-select');
+  if (forceSel) forceSel.value = musicState.settings.force;
+  const overwriteChk = $('#music-overwrite-check');
+  if (overwriteChk) overwriteChk.checked = !!musicState.settings.overwrite;
+  musicRefreshDownloadBtnTitles();
+}
+
+async function musicSetDownloadMode(mode) {
+  if (mode !== 'local' && mode !== 'earphone') return;
+  if (musicState.settings.download_mode === mode) return;
+  let data;
+  try {
+    data = await api('/api/music/settings', { method: 'POST', body: { download_mode: mode } });
+  } catch (e) { return; } // 失败：不改状态（api 已 toast）
+  musicState.settings.download_mode = (data && data.download_mode) || mode;
+  musicApplySettingsToUI();
+  musicHideDlHint();
+  toast(musicState.settings.download_mode === 'earphone' ? '下载位置：耳机 U 盘' : '下载位置：本机', 'success');
+}
+
+function musicRefreshDownloadBtnTitles() {
+  const title = musicState.settings.download_mode === 'earphone' ? '下载到耳机 U 盘' : '下载到本机';
+  document.querySelectorAll('#music-results .mt-download, #music-favorites-list .mt-download, #music-recent-list .mt-download')
+    .forEach(function (b) { b.title = title; });
+}
+
+/* ---------- 未连接耳机引导条 ---------- */
+
+function musicShowDlHint(track, btn) {
+  musicState.dlHintTrack = track || null;
+  musicState.dlHintBtn = btn || null;
+  let hint = $('#music-dl-hint');
+  const panel = $('#music-panel-search');
+  if (!hint && panel) {
+    hint = document.createElement('div');
+    hint.className = 'music-dl-hint';
+    hint.id = 'music-dl-hint';
+    hint.innerHTML =
+      '<span class="music-dl-hint-text">未检测到耳机 U 盘，请用 USB 线连接耳机后重试，或改存本机。</span>' +
+      '<div class="music-dl-hint-actions">' +
+        '<button class="music-btn ghost sm" id="music-dl-hint-retry" type="button">重试扫描</button>' +
+        '<button class="music-btn ghost sm" id="music-dl-hint-local" type="button">改存本机</button>' +
+      '</div>';
+    panel.insertBefore(hint, panel.firstChild);
+    const retry = hint.querySelector('#music-dl-hint-retry');
+    if (retry) retry.onclick = musicDlHintRetry;
+    const local = hint.querySelector('#music-dl-hint-local');
+    if (local) local.onclick = musicDlHintLocal;
+  }
+  if (hint) hint.style.display = '';
+}
+
+function musicHideDlHint() {
+  const hint = $('#music-dl-hint');
+  if (hint) hint.style.display = 'none';
+}
+
+async function musicDlHintRetry() {
+  await refreshStatus();
+  await musicLoadEarStatus();
+  const connected = !!(musicState.earStatus && musicState.earStatus.connected);
+  if (connected) {
+    musicHideDlHint();
+    toast('已检测到耳机，可再次点击下载', 'success');
+  } else {
+    toast('仍未检测到耳机 U 盘', 'error');
+  }
+}
+
+async function musicDlHintLocal() {
+  await musicSetDownloadMode('local');
+  const track = musicState.dlHintTrack;
+  const btn = musicState.dlHintBtn;
+  musicHideDlHint();
+  if (track) musicStartLocalDownload(track, btn);
 }
 
 /* ---------- Tab 切换 ---------- */
@@ -2095,6 +2465,7 @@ function musicTrackRow(t, opts) {
   row.dataset.trackKey = t.track_key || '';
   row.dataset.token = t.token || '';
   const fav = !!musicState.favKeys[t.track_key];
+  const dlTitle = musicState.settings.download_mode === 'earphone' ? '下载到耳机 U 盘' : '下载到本机';
   row.innerHTML =
     '<img class="mt-cover" src="' + escapeHtml(musicCoverSrc(t)) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' +
     '<div class="mt-main">' +
@@ -2107,7 +2478,7 @@ function musicTrackRow(t, opts) {
     '<div class="mt-actions">' +
       '<button class="mt-btn mt-play" type="button" title="试听">' + MUSIC_ICON_PLAY + '</button>' +
       '<button class="mt-btn mt-fav' + (fav ? ' active' : '') + '" type="button" title="' + (fav ? '取消收藏' : '收藏') + '">' + MUSIC_ICON_HEART + '</button>' +
-      '<button class="mt-btn mt-download" type="button" title="下载到本机">' + MUSIC_ICON_DL + '</button>' +
+      '<button class="mt-btn mt-download" type="button" title="' + dlTitle + '">' + MUSIC_ICON_DL + '</button>' +
       '<button class="mt-btn mt-earphone" type="button" title="存到耳机">' + MUSIC_ICON_EAR + '</button>' +
     '</div>';
 
@@ -2354,15 +2725,67 @@ async function musicClearHistory() {
 /* ---------- 下载到本机（500ms 轮询） ---------- */
 
 async function musicStartDownload(track, btn) {
+  if (musicState.settings.download_mode === 'earphone') {
+    await musicStartEarphoneDownload(track, btn);
+    return;
+  }
+  musicStartLocalDownload(track, btn);
+}
+
+// 下载到本机：保持原有 500ms 轮询逻辑不变
+async function musicStartLocalDownload(track, btn) {
   if (!track.token) { toast('该曲目无法下载（无音源令牌）', 'error'); return; }
   try {
     const data = await api('/api/music/download', { method: 'POST', body: { token: track.token } });
     const id = data && data.download_id;
     if (!id) return;
     if (btn) { btn.disabled = true; btn.textContent = '准备中'; }
-    musicState.downloads[id] = { btn: btn, track: track, timer: null };
+    musicState.downloads[id] = { mode: 'local', btn: btn, track: track, timer: null };
     musicPollDownload(id);
   } catch (e) { /* api 已 toast */ }
+}
+
+// 直接下载到耳机 U 盘：走传输队列（§12.2）
+async function musicStartEarphoneDownload(track, btn) {
+  const hasToken = !!track.token;
+  const hasKey = !!track.track_key;
+  if (!hasToken && !hasKey) { toast('该曲目无法下载（无音源令牌）', 'error'); return; }
+
+  const body = {
+    target: 'earphone',
+    options: { force: musicState.settings.force, overwrite: musicState.settings.overwrite },
+  };
+  if (hasToken) body.token = track.token;
+  else body.track_key = track.track_key;
+
+  let data;
+  try {
+    data = await api('/api/music/download', { method: 'POST', body: body });
+  } catch (e) {
+    musicShowDlHint(track, btn);
+    return;
+  }
+
+  const rejected = (data && data.rejected) || [];
+  const errorMsg = (data && data.error) || (rejected[0] && rejected[0].reason) || '加入耳机传输队列失败';
+  const queued = (data && data.queued) || 0;
+  if ((data && data.error) || queued === 0) {
+    toast(errorMsg, 'error');
+    musicShowDlHint(track, btn);
+    return;
+  }
+
+  // 入队成功
+  musicHideDlHint();
+  const jobs = (data && data.jobs) || [];
+  const jobId = jobs[0] && jobs[0].id;
+  toast('已加入耳机传输队列', 'success');
+  if (btn) { btn.disabled = true; btn.textContent = '队列中'; }
+  if (jobId) {
+    musicState.downloads[jobId] = { mode: 'earphone', btn: btn, track: track, jobId: jobId };
+  }
+  musicSwitchTab('queue');
+  musicStartQueuePolling();
 }
 
 function musicPollDownload(id) {
@@ -2402,8 +2825,12 @@ async function musicEnqueue(tracks) {
   if (!tracks || !tracks.length) return;
   const forceSel = $('#music-force-select');
   const overwriteChk = $('#music-overwrite-check');
-  const force = forceSel ? forceSel.value : 'auto';
-  const overwrite = !!(overwriteChk && overwriteChk.checked);
+  const force = MUSIC_FORCE_OPTIONS.indexOf(musicState.settings.force) >= 0
+    ? musicState.settings.force
+    : (forceSel ? forceSel.value : 'auto');
+  const overwrite = typeof musicState.settings.overwrite === 'boolean'
+    ? musicState.settings.overwrite
+    : !!(overwriteChk && overwriteChk.checked);
   try {
     const data = await api('/api/music/earphone/enqueue', {
       method: 'POST',
@@ -2438,6 +2865,7 @@ async function musicPollQueue() {
   } catch (e) { return; }
   if (!st) return;
   musicState.queueStatus = st;
+  musicUpdateEarphoneDownloadBtns(st);
 
   const finishedKeys = (st.records || []).map(function (r) { return r.finished_at; }).filter(Boolean);
   const finishedSet = new Set(finishedKeys);
@@ -2473,6 +2901,34 @@ async function musicOnNewTransferDone() {
   }
   await musicRefreshInEar();
   musicUpdateQueueCount();
+}
+
+// 依据传输队列状态刷新 earphone 下载按钮文案（§12.2 第 4 条）
+function musicUpdateEarphoneDownloadBtns(st) {
+  if (!st) return;
+  const jobsById = {};
+  [].concat(st.current || [], st.queue || [], st.records || []).forEach(function (j) {
+    if (j && j.id) jobsById[j.id] = j;
+  });
+  Object.keys(musicState.downloads).forEach(function (id) {
+    const rec = musicState.downloads[id];
+    if (!rec || rec.mode !== 'earphone') return;
+    const job = jobsById[id];
+    if (!job) return;
+    const btn = rec.btn;
+    if (job.status === 'running') {
+      if (btn) btn.textContent = '传输中 ' + Math.round(job.progress || 0) + '%';
+    } else if (job.status === 'done') {
+      if (btn) { btn.disabled = false; btn.textContent = '已存耳机'; }
+      delete musicState.downloads[id];
+    } else if (job.status === 'skipped') {
+      if (btn) { btn.disabled = false; btn.textContent = '已在耳机'; }
+      delete musicState.downloads[id];
+    } else if (job.status === 'error') {
+      if (btn) { btn.disabled = false; btn.textContent = '失败'; }
+      delete musicState.downloads[id];
+    }
+  });
 }
 
 function musicRenderQueue() {

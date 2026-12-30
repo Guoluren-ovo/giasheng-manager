@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """伽声管家 · 在线音乐功能 API E2E 测试脚本。
 
-契约：docs/音乐功能约定.md（§0 红线 / §3 payload / §6 HTTP API / §6.10 status/job / §8 自测边界）。
+契约：docs/音乐功能约定.md（§0 红线 / §3 payload / §6 HTTP API / §6.10 status/job /
+§8 自测边界；v2 增量 §10–§14，尤其 §11 接口契约、§13 对本脚本的要求）。
 
 两种模式：
   默认（非破坏性，绝不写 F:）：
@@ -14,11 +15,17 @@
     - stats 字段；replay 对已收藏曲目返回 local / stream
     - earphone/options、earphone/status（字段与 job 结构校验，空闲 busy=false）
     - earphone/check：F: 现有文件名命中 existing，随机名字不命中
+    - v2 增量（§11）：GET/POST /api/music/settings 字段完整、切 earphone 持久化、
+      非法 download_mode 400、数组/字符串 body 400、结束还原原始设置；
+      /api/music/download 的 target 分支：假 token+earphone 404/400、真 token+invalid 400、
+      假 token+local 保持 404 原行为，坏请求不产生本机下载文件。
 
   --full（真机验收，写 F:，默认关闭；由 Organizer 执行）：
-    写前 48 首快照（名字顺序 + MD5）→ enqueue 一首真实曲目 → 轮询到空闲并记录进度序列
-    → 核对新文件在 F: 根目录 / 顺序末尾 / 曲库 49 → 重复 enqueue 应 skipped
-    → 清理：只删本次新增文件 → 恢复原顺序 → 再次快照核对 48 首名字顺序与 MD5 完全一致、曲库 48。
+    v2 直存耳机闭环：记录写前 48 首快照（名字顺序 + MD5，读盘超时/重试）
+    → settings=earphone → download target=earphone 入队 → 按 job id 轮询到终态 done
+    → 核对新文件在 F: 根目录 / 顺序末尾 / 曲库 49 → 重复调用应 skipped
+    → 清理：只删本次新增文件 → 恢复原顺序 → 再次快照核对 48 首名字顺序与 MD5（大小写不敏感）
+    完全一致、曲库 48 → 恢复原始 settings。
 
 红线：默认模式不写 F:；不修改 5000 项目；不杀进程；不重启 5002；除本文件外不改项目文件。
 
@@ -30,13 +37,22 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
+import threading
 import time
 
 import requests
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def has_cjk(s):
+    """错误信息须为非空中文（含 CJK 字符）。"""
+    return isinstance(s, str) and bool(_CJK_RE.search(s))
 
 # ---------------------------------------------------------------------------
 # 契约常量
@@ -122,6 +138,18 @@ def post_json(path, body=None, **kw):
         return r, None
 
 
+def post_raw(path, body, **kw):
+    """发送任意 JSON 载荷（dict / list / str），用于非对象 body 的 400 校验。"""
+    r = _request("POST", path, data=json.dumps(body, ensure_ascii=False),
+                 headers={"Content-Type": "application/json"}, **kw)
+    if r is None:
+        return None, None
+    try:
+        return r, r.json()
+    except ValueError:
+        return r, None
+
+
 def delete_json(path, **kw):
     r = _request("DELETE", path, **kw)
     if r is None:
@@ -163,29 +191,62 @@ def parse_sse(resp_text):
 # ---------------------------------------------------------------------------
 # F: 快照（--full 用；默认模式不调用）
 # ---------------------------------------------------------------------------
-def f_snapshot():
-    """返回 [(name, md5), ...] 顺序与 /api/order 一致；读不到 MD5 时 md5=None。"""
-    r, j = get_json("/api/order")
-    if not envelope_ok(j):
-        return None
-    entries = [e for e in j["data"]["entries"]
-               if not e.get("is_dir") and not e.get("is_volume")]
-    snap = []
-    for e in entries:
-        name = e["name"]
-        md5 = None
-        path = e.get("path") or ""
-        if path and os.path.isfile(path):
+def _md5_file_timed(path, name, timeout=120, retries=2):
+    """读文件 MD5；单文件 timeout 秒上限、失败重试 retries 次。
+
+    用守护线程 + join 超时实现，读盘卡死时不无限阻塞；返回 (md5|None, [失败文件名])。
+    注意：线程内的阻塞 IO 不会被强制杀掉，仅主线程超时后跳过，避免脚本永久挂起。
+    """
+    failures = []
+    md5 = None
+    for attempt in range(retries + 1):
+        result = {}
+
+        def worker():
             try:
                 h = hashlib.md5()
                 with open(path, "rb") as f:
                     for chunk in iter(lambda: f.read(1 << 16), b""):
                         h.update(chunk)
-                md5 = h.hexdigest()
-            except OSError:
-                md5 = None
+                result["md5"] = h.hexdigest().lower()
+            except OSError as exc:
+                result["error"] = str(exc)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        t.join(timeout=timeout)
+        if t.is_alive():
+            failures.append(name)
+            print(f"  [警告] F: 读盘超时（{timeout}s）：{name}（第 {attempt + 1} 次尝试）")
+            continue
+        if "md5" in result:
+            md5 = result["md5"]
+            break
+        failures.append(name)
+        print(f"  [警告] F: 读盘失败：{name}: {result.get('error')}（第 {attempt + 1} 次尝试）")
+    return md5, failures
+
+
+def f_snapshot():
+    """返回 ([(name, md5), ...] 顺序与 /api/order 一致, [读失败文件名])；读不到 MD5 时 md5=None。"""
+    r, j = get_json("/api/order")
+    if not envelope_ok(j):
+        return None, []
+    entries = [e for e in j["data"]["entries"]
+               if not e.get("is_dir") and not e.get("is_volume")]
+    snap = []
+    failures = []
+    for e in entries:
+        name = e["name"]
+        path = e.get("path") or ""
+        md5 = None
+        if path and os.path.isfile(path):
+            md5, fails = _md5_file_timed(path, name)
+            failures.extend(fails)
+        else:
+            failures.append(name)
         snap.append((name, md5))
-    return snap
+    return snap, failures
 
 
 def f_snapshot_equal(a, b):
@@ -193,7 +254,8 @@ def f_snapshot_equal(a, b):
         return False, "快照读取失败"
     if [n for n, _ in a] != [n for n, _ in b]:
         return False, "文件名顺序不一致"
-    diff = [n for (n, m1), (_, m2) in zip(a, b) if m1 is not None and m2 is not None and m1 != m2]
+    diff = [n for (n, m1), (_, m2) in zip(a, b)
+            if m1 is not None and m2 is not None and m1.lower() != m2.lower()]
     if diff:
         return False, "MD5 不一致：" + ", ".join(diff[:5])
     return True, "名字顺序与 MD5 完全一致"
@@ -363,6 +425,9 @@ def main():
             else:
                 dl_id = j["data"].get("download_id")
                 check(bool(dl_id), "download 返回 download_id", str(dl_id))
+                # v2 §11.3：local 分支（缺省 target）返回新增 mode=local 字段
+                check(j["data"].get("mode") == "local",
+                      "local 下载返回 mode=local", json.dumps(j["data"], ensure_ascii=False)[:120])
                 # 轮询直到 done / error / 超时
                 final_status, dl_record = None, None
                 deadline = time.time() + 180
@@ -575,6 +640,130 @@ def main():
         else:
             check(False, "获取 F: 现有文件名用于 check", "order 无音频条目")
 
+        # ---- 14. v2 增量：下载位置（settings 持久化/非法值 + download target 分支；不写 F:）----
+        # §11 契约；若 5002 仍是旧进程（无 v2 路由），settings GET 返回 404 → 记一条 FAIL，
+        # 提示由 Organizer 重启 5002 后复跑，后续 v2 子项不再堆假象 FAIL。
+        v2_available = False
+        r, j = get_json("/api/music/settings")
+        if r is None:
+            check(False, "GET /api/music/settings 可连接", "请求异常；详见 /api/ping")
+        elif r.status_code == 404:
+            check(False, "GET /api/music/settings v2 路由已加载",
+                  "HTTP 404：5002 旧进程尚未加载 v2 路由，请由 Organizer 重启 5002 后复跑本脚本")
+        elif not envelope_ok(j):
+            check(False, "GET /api/music/settings 信封 ok",
+                  f"HTTP {r.status_code} body={r.text[:120] if r else ''}")
+        else:
+            v2_available = True
+            v2_settings = dict(j["data"])
+            sdata = j["data"]
+            missing = [k for k in ("download_mode", "force", "overwrite") if k not in sdata]
+            check(not missing, "settings 含 download_mode/force/overwrite 三字段",
+                  f"missing={missing}")
+            check(sdata.get("download_mode") in ("local", "earphone"),
+                  "download_mode ∈ {local, earphone}", str(sdata.get("download_mode")))
+            check(isinstance(sdata.get("overwrite"), bool),
+                  "overwrite 为布尔值", str(sdata.get("overwrite")))
+
+        if v2_available:
+            orig_settings = {k: v2_settings.get(k) for k in ("download_mode", "force", "overwrite")}
+            try:
+                # 14.1 POST 切 earphone → 再 GET 仍为 earphone（持久化）
+                r, j = post_json("/api/music/settings", {"download_mode": "earphone"})
+                if not envelope_ok(j):
+                    check(False, "POST settings 切 earphone 受理",
+                          f"HTTP {r.status_code if r else '?'} body={r.text[:120] if r else ''}")
+                else:
+                    check(j["data"].get("download_mode") == "earphone",
+                          "POST earphone 返回 download_mode=earphone",
+                          json.dumps(j["data"], ensure_ascii=False))
+                rr, jj = get_json("/api/music/settings")
+                if envelope_ok(jj):
+                    check(jj["data"].get("download_mode") == "earphone",
+                          "再次 GET 仍为 earphone（持久化）",
+                          json.dumps(jj["data"], ensure_ascii=False))
+                else:
+                    check(False, "切 earphone 后 GET 持久化核对",
+                          f"HTTP {rr.status_code if rr else '?'}")
+
+                # 14.2 非法 download_mode → 400 + ok=false + 中文 error
+                r, j = post_json("/api/music/settings", {"download_mode": "xxx"})
+                err = j.get("error") if isinstance(j, dict) else None
+                check(r is not None and r.status_code == 400
+                      and isinstance(j, dict) and j.get("ok") is False and has_cjk(err),
+                      "非法 download_mode=xxx → 400 + 中文 error",
+                      f"HTTP {r.status_code if r else '?'} error={err}")
+
+                # 14.3 非 JSON 对象（数组 / 字符串）→ 400 + 中文 error
+                for label, bad in (("数组", [1, 2, 3]), ("字符串", "not-a-object")):
+                    r, j = post_raw("/api/music/settings", bad)
+                    err = j.get("error") if isinstance(j, dict) else None
+                    check(r is not None and r.status_code == 400
+                          and isinstance(j, dict) and j.get("ok") is False and has_cjk(err),
+                          f"settings body 为{label} → 400 + 中文 error",
+                          f"HTTP {r.status_code if r else '?'} error={err}")
+
+                # 非法值/非对象 body 不得落盘：再次 GET 仍为 earphone
+                rr, jj = get_json("/api/music/settings")
+                if envelope_ok(jj):
+                    check(jj["data"].get("download_mode") == "earphone",
+                          "非法写入未持久化，download_mode 仍为 earphone",
+                          json.dumps(jj["data"], ensure_ascii=False))
+
+                # 14.4 download target 分支（不产生本机下载、不写 F:）
+                r0, j0 = get_json("/api/music/downloads")
+                dl_before = {it.get("rel_path") for it in j0["data"].get("items", [])} \
+                    if envelope_ok(j0) else set()
+
+                # 假 token + target=earphone → 404/400 中文信封，不入队不写盘
+                r, j = post_json("/api/music/download",
+                                 {"token": "fake-token-xxx", "target": "earphone"})
+                err = j.get("error") if isinstance(j, dict) else None
+                check(r is not None and r.status_code in (400, 404)
+                      and isinstance(j, dict) and j.get("ok") is False and has_cjk(err),
+                      "假 token + target=earphone → 404/400 中文信封",
+                      f"HTTP {r.status_code if r else '?'} error={err}")
+
+                # 真实 token + target=invalid → 400
+                if test_track and test_track.get("token"):
+                    r, j = post_json("/api/music/download",
+                                     {"token": test_track["token"], "target": "invalid"})
+                    err = j.get("error") if isinstance(j, dict) else None
+                    check(r is not None and r.status_code == 400
+                          and isinstance(j, dict) and j.get("ok") is False and has_cjk(err),
+                          "真实 token + target=invalid → 400 中文信封",
+                          f"HTTP {r.status_code if r else '?'} error={err}")
+                else:
+                    check(False, "真实 token 可用于 target=invalid 校验", "无搜索结果 token")
+
+                # 假 token + target=local → 保持原 404 行为不回归
+                r, j = post_json("/api/music/download",
+                                 {"token": "fake-token-xxx", "target": "local"})
+                err = j.get("error") if isinstance(j, dict) else None
+                check(r is not None and r.status_code == 404
+                      and isinstance(j, dict) and j.get("ok") is False,
+                      "假 token + target=local 保持 404 原行为",
+                      f"HTTP {r.status_code if r else '?'} error={err}")
+
+                # 坏请求不得在本机 downloads/ 产生新文件
+                r0, j0 = get_json("/api/music/downloads")
+                dl_after = {it.get("rel_path") for it in j0["data"].get("items", [])} \
+                    if envelope_ok(j0) else set()
+                check(dl_before == dl_after,
+                      "earphone/非法 target 坏请求未产生本机下载文件",
+                      f"new={sorted(dl_after - dl_before)}")
+            finally:
+                # 14.5 测试结束必须恢复原始 settings（即使前面断言失败）
+                r, j = post_json("/api/music/settings", dict(orig_settings))
+                rr, jj = get_json("/api/music/settings")
+                if envelope_ok(jj):
+                    restored = all(jj["data"].get(k) == orig_settings[k] for k in orig_settings)
+                    check(restored, "测试结束 settings 已恢复原始值",
+                          json.dumps(jj["data"], ensure_ascii=False))
+                else:
+                    check(False, "恢复 settings 后 GET 核对",
+                          f"HTTP {rr.status_code if rr else '?'}")
+
     finally:
         # ---- 收尾：删除本次下载到本机的文件（不动写前已存在的下载）----
         for abs_path in downloaded_abs_paths:
@@ -603,21 +792,47 @@ def main():
     sys.exit(1 if failed else 0)
 
 
-def run_full_mode(keyword):
-    """真机验收：写 F: 一首 → 校验 → 清理并恢复原 48 首顺序/MD5。"""
-    print("\n----- [--full] 真机写 F: 闭环 -----")
-    cleanup_done = False
+def _find_job(st, job_id):
+    """在 current / queue / records 中按 job id 精确查找。"""
+    pools = [st.get("current")] + (st.get("queue") or []) + (st.get("records") or [])
+    for job in pools:
+        if job and job.get("id") == job_id:
+            return job
+    return None
 
-    # 写前快照
-    before = f_snapshot()
+
+def run_full_mode(keyword):
+    """真机验收（v2 直存耳机闭环）：写 F: 一首 → 校验 → 清理并恢复原 48 首顺序/MD5/settings。"""
+    print("\n----- [--full] 真机写 F: 闭环（v2：download target=earphone 直存耳机）-----")
+    cleanup_done = False
+    added_target = None
+    job_progress_seq = []
+    orig_settings = None
+
+    # 写前快照（名字顺序 + MD5，读盘超时/重试；读失败文件名列入 failures）
+    before, snap_fail = f_snapshot()
     check(before is not None, "写前 F: 快照读取成功", f"count={len(before) if before else 0}")
+    if snap_fail:
+        print(f"  [警告] 写前快照读盘失败 {len(snap_fail)} 个文件：{snap_fail[:5]}")
     if before is None:
         return False
     before_names = [n for n, _ in before]
     check(len(before) == 48, "写前 F: 为 48 首", f"count={len(before)}")
 
-    added_target = None
-    job_progress_seq = []
+    # 记录原始 settings，结束恢复
+    r, j = get_json("/api/music/settings")
+    if envelope_ok(j):
+        orig_settings = {k: j["data"].get(k) for k in ("download_mode", "force", "overwrite")}
+
+    def _restore_settings():
+        if orig_settings:
+            post_json("/api/music/settings", dict(orig_settings))
+            rr, jj = get_json("/api/music/settings")
+            if envelope_ok(jj):
+                restored = all(jj["data"].get(k) == orig_settings[k] for k in orig_settings)
+                check(restored, "full 结束 settings 已恢复原始值",
+                      json.dumps(jj["data"], ensure_ascii=False))
+
     try:
         # 真实搜索取一首歌
         r = _request("GET", "/api/music/search",
@@ -629,38 +844,69 @@ def run_full_mode(keyword):
             return False
         track = payloads[0]
 
-        # enqueue
-        r, j = post_json("/api/music/earphone/enqueue",
-                         {"tracks": [track], "options": {"force": "auto", "overwrite": False}})
+        # 切到耳机直存模式（结束由 _restore_settings 还原）
+        post_json("/api/music/settings", {"download_mode": "earphone"})
+
+        # 本机 downloads 清单快照：earphone 分支不得写本机 downloads/
+        r0, j0 = get_json("/api/music/downloads")
+        dl_before = {it.get("rel_path") for it in j0["data"].get("items", [])} \
+            if envelope_ok(j0) else set()
+
+        # v2 §11.3：POST /api/music/download target=earphone
+        r, j = post_json("/api/music/download",
+                         {"token": track["token"], "target": "earphone",
+                          "options": {"force": "auto", "overwrite": False}})
         if not envelope_ok(j):
-            check(False, "full enqueue 受理", f"HTTP {r.status_code if r else '?'} body={r.text[:160] if r else ''}")
+            check(False, "full download(target=earphone) 受理",
+                  f"HTTP {r.status_code if r else '?'} body={r.text[:160] if r else ''}")
             return False
         enq = j["data"]
+        check(enq.get("mode") == "earphone", "直存耳机 data.mode=earphone",
+              json.dumps(enq, ensure_ascii=False)[:160])
         rejected = enq.get("rejected", [])
-        check(enq.get("queued", 0) >= 1 and not rejected, "full enqueue 进入队列（无 rejected）",
+        check(enq.get("queued", 0) >= 1 and not rejected,
+              "直存耳机进入队列（无 rejected）",
               f"queued={enq.get('queued')} rejected={rejected}")
         if rejected:
             check(False, "耳机未连接或被拒", str(rejected[0]))
             return False
+        jobs = enq.get("jobs", [])
+        job_id = jobs[0].get("id") if jobs else None
+        check(bool(job_id), "首条 job 已返回 id", str(job_id))
 
-        # 0.4s 轮询直到空闲
+        # 直存耳机不得在本机 downloads/ 产生新文件
+        r0, j0 = get_json("/api/music/downloads")
+        dl_after = {it.get("rel_path") for it in j0["data"].get("items", [])} \
+            if envelope_ok(j0) else set()
+        check(dl_before == dl_after, "直存耳机未写本机 downloads/ 目录",
+              f"new={sorted(dl_after - dl_before)}")
+
+        # 0.4s 按 job id 轮询直到终态 done/error/skipped，记录进度序列
         terminal_job = None
         deadline = time.time() + 300
         while time.time() < deadline:
             rr, jj = get_json("/api/music/earphone/status")
             if envelope_ok(jj):
                 st = jj["data"]
-                cur = st.get("current")
+                cur = _find_job(st, job_id) if job_id else st.get("current")
                 if cur:
                     job_progress_seq.append({
                         "status": cur.get("status"), "stage": cur.get("stage"),
                         "progress": cur.get("progress"), "message": cur.get("message"),
                     })
+                if cur and cur.get("status") in ("done", "error", "skipped"):
+                    terminal_job = cur
+                    break
                 if not st.get("busy") and not st.get("queue"):
-                    # 找终态 job
-                    recs = st.get("records", [])
-                    if recs:
-                        terminal_job = recs[0]
+                    terminal_job = next((x for x in (st.get("records") or [])
+                                         if x.get("id") == job_id), None)
+                    if terminal_job:
+                        job_progress_seq.append({
+                            "status": terminal_job.get("status"),
+                            "stage": terminal_job.get("stage"),
+                            "progress": terminal_job.get("progress"),
+                            "message": terminal_job.get("message"),
+                        })
                     break
             time.sleep(0.4)
 
@@ -689,17 +935,31 @@ def run_full_mode(keyword):
         lib_count = jj["data"].get("count") if envelope_ok(jj) else None
         check(lib_count == len(before) + 1, "曲库计数 49", f"count={lib_count}")
 
-        # 重复 enqueue 同一首应 skipped
-        r, j = post_json("/api/music/earphone/enqueue",
-                         {"tracks": [track], "options": {"force": "auto", "overwrite": False}})
+        # 重复调用同一首应 skipped（按第二个 job id 跟踪）
+        r, j = post_json("/api/music/download",
+                         {"token": track["token"], "target": "earphone"})
+        skip_job_id = None
         if envelope_ok(j):
-            jobs = j["data"].get("jobs", [])
-            st0 = jobs[0].get("status") if jobs else None
-            act0 = jobs[0].get("action") if jobs else None
-            check(st0 == "skipped" or act0 == "skipped_exists",
-                  "重复 enqueue 已在耳机曲目应 skipped", f"status={st0} action={act0}")
+            skip_jobs = j["data"].get("jobs", [])
+            skip_job_id = skip_jobs[0].get("id") if skip_jobs else None
+        if skip_job_id:
+            skip_job = None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                rr, jj = get_json("/api/music/earphone/status")
+                if envelope_ok(jj):
+                    skip_job = _find_job(jj["data"], skip_job_id)
+                    if skip_job and skip_job.get("status") in ("done", "error", "skipped"):
+                        break
+                time.sleep(0.4)
+            check(skip_job is not None and
+                  (skip_job.get("status") == "skipped"
+                   or skip_job.get("action") == "skipped_exists"),
+                  "重复下载已在耳机曲目应 skipped",
+                  f"status={(skip_job or {}).get('status')} "
+                  f"action={(skip_job or {}).get('action')}")
         else:
-            check(False, "重复 enqueue 响应", f"HTTP {r.status_code if r else '?'}")
+            check(False, "重复下载返回第二个 job id", f"HTTP {r.status_code if r else '?'}")
 
         # 等待空闲后清理
         deadline = time.time() + 60
@@ -735,8 +995,10 @@ def run_full_mode(keyword):
             post_json("/api/order/rollback", {})
         cleanup_done = True
 
-        # 写后快照核对
-        after = f_snapshot()
+        # 写后快照核对（MD5 大小写不敏感）
+        after, after_fail = f_snapshot()
+        if after_fail:
+            print(f"  [警告] 写后快照读盘失败 {len(after_fail)} 个文件：{after_fail[:5]}")
         equal, msg = f_snapshot_equal(before, after)
         check(equal, "清理后 F: 48 首名字顺序与 MD5 完全一致", msg)
         rr, jj = get_json("/api/library")
@@ -761,6 +1023,9 @@ def run_full_mode(keyword):
         except Exception as exc2:
             print("  [异常清理失败]", exc2)
         return False
+    finally:
+        # 无论成功/失败，恢复原始 settings
+        _restore_settings()
 
 
 if __name__ == "__main__":

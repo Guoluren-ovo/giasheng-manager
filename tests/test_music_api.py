@@ -57,6 +57,7 @@ FAKE_SONG = SimpleNamespace(
 VALID_TOKEN = REGISTRY.add(FAKE_SONG, "MiguMusicClient")
 
 DOWNLOAD_RECORDS = {}
+START_DOWNLOAD_CALLS = []
 
 
 def _fake_search_stream(keyword, sources):
@@ -82,6 +83,7 @@ def _fake_search_stream(keyword, sources):
 def _fake_start_download(token):
     if token not in REGISTRY._items:
         raise ValueError("曲目已过期，请重新搜索")
+    START_DOWNLOAD_CALLS.append(token)
     dl_id = "dl_test_001"
     DOWNLOAD_RECORDS[dl_id] = {
         "download_id": dl_id, "status": "done", "downloaded": 1024, "total": 1024,
@@ -128,7 +130,52 @@ fake_music.start_download = _fake_start_download
 fake_music.get_download = lambda dl_id: DOWNLOAD_RECORDS.get(dl_id)
 fake_music.list_downloads = lambda: list(LOCAL_RECORDS)
 fake_music.start_replay = _fake_start_replay
+
+
+def _fake_track_payload(song_info, token):
+    return {
+        "token": token,
+        "track_key": "MiguMusicClient:12345",
+        "identifier": "",
+        "source": "Migu",
+        "source_id": "MiguMusicClient",
+        "source_label": "咪咕音乐",
+        "song_name": getattr(song_info, "song_name", "") or "晴天",
+        "singers": getattr(song_info, "singers", "") or "周杰伦",
+        "ext": "mp3",
+    }
+
+
+fake_music.track_payload = _fake_track_payload
 sys.modules["backend.music"] = fake_music
+
+# ---------------------------------------------------------------------------
+# stub backend.music_transfer（lazy import 解析；不触碰真实传输队列/设备）
+# ---------------------------------------------------------------------------
+ENQUEUE_CALLS = []
+ENQUEUE_BEHAVIOR = {
+    "raise": False, "queued": 1, "rejected": [], "error": None,
+}
+
+
+def _fake_enqueue(items, options=None):
+    ENQUEUE_CALLS.append({"items": list(items or []), "options": dict(options or {})})
+    if ENQUEUE_BEHAVIOR["raise"]:
+        raise RuntimeError("boom")
+    queued = ENQUEUE_BEHAVIOR["queued"]
+    return {
+        "jobs": [{"id": "t_fake1", "track_key": (items[0].get("track_key") if items else None)}]
+        if queued else [],
+        "rejected": list(ENQUEUE_BEHAVIOR["rejected"]),
+        "total": len(items or []),
+        "queued": queued,
+        "error": ENQUEUE_BEHAVIOR["error"],
+    }
+
+
+fake_transfer = types.ModuleType("backend.music_transfer")
+fake_transfer.enqueue = _fake_enqueue
+sys.modules["backend.music_transfer"] = fake_transfer
 
 # ---------------------------------------------------------------------------
 # music_store 指向临时库；config 封面目录指向临时目录
@@ -137,6 +184,8 @@ from backend import music_store as store  # noqa: E402
 import config  # noqa: E402
 
 TMP_DIR = tempfile.mkdtemp(prefix="music_api_test_")
+OLD_DATA_DIR = config.DATA_DIR
+config.DATA_DIR = TMP_DIR  # settings 持久化落到临时目录，不写真实 data/music_settings.json
 store.DB_PATH = os.path.join(TMP_DIR, "music.db")
 config.MUSIC_COVER_DIR = os.path.join(TMP_DIR, "covers")
 os.makedirs(config.MUSIC_COVER_DIR, exist_ok=True)
@@ -343,6 +392,184 @@ def main():
     resp = client.get("/api/music/cover?key=no_such_key")
     check(resp.status_code == 404, "cover?key= 未知 key 404")
 
+    # ------------------------------------------------------------------
+    # v2 §11.1 / §11.2 下载设置
+    # ------------------------------------------------------------------
+    resp = client.get("/api/music/settings")
+    body = _json(resp)
+    check(resp.status_code == 200 and body["ok"] and body["data"] ==
+          {"download_mode": "local", "force": "auto", "overwrite": False},
+          "GET settings 返回默认值", str(body))
+
+    resp = client.post("/api/music/settings", json={"download_mode": "earphone"})
+    body = _json(resp)
+    check(resp.status_code == 200 and body["ok"] and body["data"] ==
+          {"download_mode": "earphone", "force": "auto", "overwrite": False},
+          "POST settings 部分更新 download_mode", str(body))
+
+    resp = client.post("/api/music/settings",
+                       json={"force": "mp3_320", "unknown": 123})
+    body = _json(resp)
+    check(resp.status_code == 200 and body["ok"] and body["data"] ==
+          {"download_mode": "earphone", "force": "mp3_320", "overwrite": False},
+          "POST settings 未知键被忽略", str(body))
+    check("unknown" not in _json(client.get("/api/music/settings"))["data"],
+          "POST settings 未知键未落盘")
+
+    resp = client.post("/api/music/settings", json={"force": "wav"})
+    body = _json(resp)
+    check(resp.status_code == 400 and body["ok"] is False and "force" in body["error"],
+          "POST settings 非法 force 400", str(body))
+    resp = client.post("/api/music/settings", json={"overwrite": "yes"})
+    body = _json(resp)
+    check(resp.status_code == 400 and body["ok"] is False and "overwrite" in body["error"],
+          "POST settings 非布尔 overwrite 400", str(body))
+
+    resp = client.post("/api/music/settings", json=["download_mode", "local"])
+    body = _json(resp)
+    check(resp.status_code == 400 and body["ok"] is False
+          and "JSON 对象" in body["error"], "POST settings 数组 400", str(body))
+    resp = client.post("/api/music/settings", data='"abc"',
+                       content_type="application/json")
+    body = _json(resp)
+    check(resp.status_code == 400 and body["ok"] is False,
+          "POST settings 字符串 400", str(body))
+
+    resp = client.post("/api/music/settings", json={})
+    body = _json(resp)
+    check(resp.status_code == 200 and body["ok"], "POST settings 空对象 200", str(body))
+
+    # ------------------------------------------------------------------
+    # v2 §11.3 download target=local / earphone
+    # ------------------------------------------------------------------
+    ENQUEUE_CALLS.clear()
+    START_DOWNLOAD_CALLS.clear()
+
+    # local：缺省 target
+    resp = client.post("/api/music/download", json={"token": VALID_TOKEN})
+    body = _json(resp)
+    check(resp.status_code == 200 and body["ok"] and body["data"]["mode"] == "local"
+          and body["data"]["download_id"] == "dl_test_001",
+          "download 缺省 target=local 返回 mode=local", str(body))
+    check(len(START_DOWNLOAD_CALLS) == 1, "缺省 local 调用了 start_download")
+    check(len(ENQUEUE_CALLS) == 0, "缺省 local 未入队耳机传输")
+
+    # local：显式 target=local
+    resp = client.post("/api/music/download",
+                       json={"token": VALID_TOKEN, "target": "local"})
+    body = _json(resp)
+    check(resp.status_code == 200 and body["data"]["mode"] == "local",
+          "download 显式 target=local 返回 mode=local", str(body))
+    check(len(START_DOWNLOAD_CALLS) == 2, "显式 local 也调用 start_download")
+
+    # target 非法 400
+    resp = client.post("/api/music/download",
+                       json={"token": VALID_TOKEN, "target": "usb"})
+    body = _json(resp)
+    check(resp.status_code == 400 and body["ok"] is False
+          and "local" in body["error"], "download target 非法 400", str(body))
+
+    # earphone：缺 token 且缺 track_key → 400
+    resp = client.post("/api/music/download", json={"target": "earphone"})
+    body = _json(resp)
+    check(resp.status_code == 400 and body["ok"] is False and "token" in body["error"],
+          "earphone 缺 token 400", str(body))
+
+    # token 过期且无 track_key → 404
+    resp = client.post("/api/music/download",
+                       json={"token": "bad", "target": "earphone"})
+    body = _json(resp)
+    check(resp.status_code == 404 and body["ok"] is False and "过期" in body["error"],
+          "earphone token 过期无 track_key 404", str(body))
+
+    # REGISTRY token 入队，且不调 start_download
+    ENQUEUE_CALLS.clear()
+    START_DOWNLOAD_CALLS.clear()
+    resp = client.post("/api/music/download",
+                       json={"token": VALID_TOKEN, "target": "earphone"})
+    body = _json(resp)
+    check(resp.status_code == 200 and body["ok"] and body["data"]["mode"] == "earphone"
+          and body["data"]["queued"] == 1, "earphone REGISTRY token 入队", str(body))
+    check(len(ENQUEUE_CALLS) == 1, "earphone 调用了 transfer.enqueue")
+    check(len(START_DOWNLOAD_CALLS) == 0, "earphone 未调用 start_download")
+    check(ENQUEUE_CALLS[0]["items"][0]["token"] == VALID_TOKEN,
+          "入队 payload 带 token", str(ENQUEUE_CALLS[0]["items"]))
+
+    # track_key 命中 store 入队
+    if store.get_track("MiguMusicClient:12345", db_path=store.DB_PATH) is None:
+        store.toggle_favorite(_track(), db_path=store.DB_PATH)
+    ENQUEUE_CALLS.clear()
+    resp = client.post("/api/music/download",
+                       json={"track_key": "MiguMusicClient:12345",
+                             "target": "earphone"})
+    body = _json(resp)
+    check(resp.status_code == 200 and body["data"]["mode"] == "earphone"
+          and body["data"]["queued"] == 1, "earphone track_key 命中 store 入队", str(body))
+    check(ENQUEUE_CALLS[0]["items"][0]["track_key"] == "MiguMusicClient:12345",
+          "入队 payload 为 store 记录", str(ENQUEUE_CALLS[0]["items"]))
+
+    # track_key 未命中 → 404
+    resp = client.post("/api/music/download",
+                       json={"track_key": "missing:key", "target": "earphone"})
+    check(resp.status_code == 404, "earphone track_key 未命中 404")
+
+    # options 覆盖 settings（先把 settings 置为 flac16 / overwrite=True）
+    client.post("/api/music/settings", json={"force": "flac16", "overwrite": True})
+    ENQUEUE_CALLS.clear()
+    resp = client.post("/api/music/download", json={
+        "token": VALID_TOKEN, "target": "earphone",
+        "options": {"force": "mp3_320", "overwrite": False}})
+    check(resp.status_code == 200, "options 覆盖请求成功", str(_json(resp)))
+    check(ENQUEUE_CALLS[0]["options"] == {"force": "mp3_320", "overwrite": False},
+          "options 覆盖 force/overwrite", str(ENQUEUE_CALLS[0]["options"]))
+
+    # options 空对象 → 兜底 settings
+    ENQUEUE_CALLS.clear()
+    resp = client.post("/api/music/download", json={
+        "token": VALID_TOKEN, "target": "earphone", "options": {}})
+    check(ENQUEUE_CALLS[0]["options"] == {"force": "flac16", "overwrite": True},
+          "options 空对象兜底 settings", str(ENQUEUE_CALLS[0]["options"]))
+
+    # 无 options 字段 → 兜底 settings
+    ENQUEUE_CALLS.clear()
+    resp = client.post("/api/music/download",
+                       json={"token": VALID_TOKEN, "target": "earphone"})
+    check(ENQUEUE_CALLS[0]["options"] == {"force": "flac16", "overwrite": True},
+          "无 options 字段兜底 settings", str(ENQUEUE_CALLS[0]["options"]))
+
+    # 设备未连接：enqueue 返回 jobs=[]/queued=0/rejected/error，仍 200 透传
+    ENQUEUE_BEHAVIOR.update({
+        "queued": 0,
+        "rejected": [{"name": "晴天 - 周杰伦.mp3",
+                      "reason": "未检测到伽声耳机，请先到「设备连接」页扫描设备"}],
+        "error": "未检测到伽声耳机，请先到「设备连接」页扫描设备",
+    })
+    resp = client.post("/api/music/download",
+                       json={"token": VALID_TOKEN, "target": "earphone"})
+    body = _json(resp)
+    check(resp.status_code == 200 and body["ok"] is True and body["data"]["mode"] == "earphone"
+          and body["data"]["jobs"] == [] and body["data"]["queued"] == 0
+          and len(body["data"]["rejected"]) == 1 and bool(body["data"]["error"]),
+          "未连接分支 200 透传 jobs/queued/rejected/error", str(body))
+
+    # enqueue 抛异常 → 502
+    ENQUEUE_BEHAVIOR.update({"raise": True})
+    resp = client.post("/api/music/download",
+                       json={"token": VALID_TOKEN, "target": "earphone"})
+    body = _json(resp)
+    check(resp.status_code == 502 and body["ok"] is False
+          and body["error"].startswith("加入耳机传输队列失败"),
+          "enqueue 异常 502", str(body))
+
+    # music 模块未就绪 → 503
+    ENQUEUE_BEHAVIOR.update({"raise": False})
+    orig_load = music_api._load_music
+    music_api._load_music = lambda: None
+    resp = client.post("/api/music/download",
+                       json={"token": VALID_TOKEN, "target": "earphone"})
+    check(resp.status_code == 503, "music 未就绪 503")
+    music_api._load_music = orig_load
+
     # ---- 确保没有 earphone 路由被本蓝图注册 ----
     rules = [r.rule for r in app.url_map.iter_rules()]
     check(not any("/earphone" in rule for rule in rules),
@@ -354,6 +581,7 @@ def main():
         store.clear_play_history(db_path=store.DB_PATH)
     except Exception:
         pass
+    config.DATA_DIR = OLD_DATA_DIR
     shutil.rmtree(TMP_DIR, ignore_errors=True)
     shutil.rmtree(FAKE_DOWNLOAD_DIR, ignore_errors=True)
 

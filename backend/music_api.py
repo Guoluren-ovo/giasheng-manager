@@ -19,6 +19,7 @@ from flask import (Blueprint, Response, jsonify, request, send_file,
                    send_from_directory, stream_with_context)
 
 import config
+from backend import music_settings as settings_store
 from backend import music_store as store
 
 urllib3.disable_warnings()
@@ -306,12 +307,43 @@ def api_music_lyric(token):
 
 
 # ---------------------------------------------------------------------------
-# 6.6 下载到本机
+# v2 下载设置（§11.1 / §11.2）
+# ---------------------------------------------------------------------------
+
+@bp.route("/api/music/settings", methods=["GET"])
+def api_music_settings_get():
+    return _ok(settings_store.get_settings())
+
+
+@bp.route("/api/music/settings", methods=["POST"])
+def api_music_settings_post():
+    raw = request.get_json(force=True, silent=True)
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        return _fail("设置参数格式错误，应为 JSON 对象", 400)
+    try:
+        result = settings_store.save_settings(raw)
+    except ValueError as exc:
+        return _fail(str(exc), 400)
+    return _ok(result)
+
+
+# ---------------------------------------------------------------------------
+# 6.6 下载到本机（v2：target=local|earphone）
 # ---------------------------------------------------------------------------
 
 @bp.route("/api/music/download", methods=["POST"])
 def api_music_download():
     body = request.get_json(force=True, silent=True) or {}
+    target = str(body.get("target") or "local").strip().lower()
+    if target not in ("local", "earphone"):
+        return _fail("下载位置参数不正确（仅支持 local 或 earphone）", 400)
+
+    if target == "earphone":
+        return _download_to_earphone(body)
+
+    # ---- local：完全保持原逻辑，仅在返回上新增 mode=local ----
     token = (body.get("token") or "").strip()
     if not token:
         return _fail("缺少曲目 token", 400)
@@ -327,6 +359,54 @@ def api_music_download():
         return _fail(str(exc), 404)
     except Exception as exc:
         return _fail(f"下载启动失败: {exc}", 502)
+    result = dict(result or {})
+    result.setdefault("mode", "local")
+    return _ok(result)
+
+
+def _download_to_earphone(body):
+    """target=earphone：解析曲目后加入耳机传输队列（§11.3）。
+
+    不调用 start_download、不写 downloads/；设备未连接时 enqueue 返回
+    jobs=[]/queued=0/rejected/error，仍以 200 ok:true 原样透传。
+    """
+    token = (body.get("token") or "").strip()
+    track_key = (body.get("track_key") or "").strip()
+    if not token and not track_key:
+        return _fail("缺少曲目 token", 400)
+
+    music = _load_music()
+    if music is None:
+        return _fail("在线音乐模块未就绪，请稍后再试", 503)
+
+    payload = None
+    entry = music.REGISTRY.get(token) if token else None
+    if entry:
+        payload = music.track_payload(entry["song_info"], token)
+    elif track_key:
+        record = store.get_track(track_key)
+        if record:
+            payload = dict(record)
+    if payload is None:
+        return _fail("曲目已过期，请重新搜索", 404)
+
+    current = settings_store.get_settings()
+    opts = body.get("options")
+    opts = opts if isinstance(opts, dict) else {}
+    force = opts.get("force") or current.get("force") or "auto"
+    overwrite_raw = opts.get("overwrite")
+    overwrite = overwrite_raw if isinstance(overwrite_raw, bool) \
+        else current.get("overwrite", False)
+
+    try:
+        from backend import music_transfer as transfer  # lazy import
+        enqueued = transfer.enqueue([payload],
+                                    {"force": force, "overwrite": overwrite})
+    except Exception as exc:
+        return _fail(f"加入耳机传输队列失败：{exc}", 502)
+
+    result = dict(enqueued or {})
+    result["mode"] = "earphone"
     return _ok(result)
 
 
